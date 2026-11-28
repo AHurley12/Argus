@@ -9150,6 +9150,10 @@ window.ArgusAdmin = (function() {
       if (!ev) throw new Error('Event not found');
 
       // Write to permanent events table
+      // Set expires_at based on severity — same TTL rules as approveEvent()
+      var _pmTTL     = { CRITICAL: 7, WARNING: 5, WATCH: 3, LOW: 2 };
+      var _pmSev     = (ev.data && ev.data.severity) || 'WATCH';
+      var _pmExpires = new Date(Date.now() + (_pmTTL[_pmSev] || 3) * 24 * 60 * 60 * 1000).toISOString();
       return sbFetch('/rest/v1/argus_permanent_events', {
         method: 'POST',
         headers: { 'Prefer': 'return=minimal' },
@@ -9160,6 +9164,7 @@ window.ArgusAdmin = (function() {
           location:   ev.location,
           data:       ev.data,
           created_by: window.ArgusSession ? window.ArgusSession.email : 'admin',
+          expires_at: _pmExpires,
         })
       });
     })
@@ -9630,8 +9635,29 @@ window.ArgusAdmin = (function() {
     .catch(function(e) { alert('Extend failed: ' + e.message); });
   }
 
+  // ── Periodic admin queue refresh — keeps queue current when panel is open ────
+  // Fires every 2 minutes; skips silently when panel is closed or tab is hidden.
+  setInterval(function() {
+    if (!expanded || document.hidden) return;
+    var active = document.querySelector('.admin-tab.active');
+    var pane   = active ? active.dataset.pane : 'eq';
+    if (pane === 'eq') loadQueue();
+    else if (pane === 'ml') loadAutoModLog();
+  }, 2 * 60 * 1000);
+
   return { toggle: toggle, switchTab: switchTab, loadUsers: loadUsers, loadQueue: loadQueue, queueAction: queueAction, approveEvent: approveEvent, setTier: setTier, loadRequests: loadRequests, requestAction: requestAction, permanentAction: permanentAction, _reloadPermanent: _reloadPermanent, _plotAnalystPin: _plotAnalystPin, removeAnalystPin: removeAnalystPin, loadHistory: loadHistory, clearHistory: clearHistory, deletePermanentEvent: deletePermanentEvent, deletePermanentByTitle: deletePermanentByTitle, highlightDupe: highlightDupe, _inlineConfirmPerm: _inlineConfirmPerm, extendExpiry: extendExpiry, loadAutoModLog: loadAutoModLog, exportAutoModLog: exportAutoModLog, boot: boot };
 })();
+
+// ── Periodic globe refresh — re-checks permanent events every 15 minutes ─────
+// Re-fetches the expiry-filtered list so pins whose expires_at has passed
+// disappear from the globe without requiring a page reload.
+// Runs for all users (not just admins); skips when tab is hidden.
+setInterval(function() {
+  if (document.hidden) return;
+  if (window.ArgusAdmin && window.ArgusAdmin._reloadPermanent) {
+    window.ArgusAdmin._reloadPermanent();
+  }
+}, 15 * 60 * 1000);
 </script>
 
 <script>

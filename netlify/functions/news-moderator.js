@@ -13,6 +13,9 @@
 // On REJECT:  deletes the queue row (or sets status=denied if already in DB).
 // On HOLD:    leaves queue row as pending for human review.
 //
+// Every decision is written to argus_auto_mod_log with a 30-day TTL.
+// Expired log entries are pruned on each invocation (non-critical, fire-and-forget).
+//
 // Env vars required: ANTHROPIC_KEY, SUPABASE_URL, SUPABASE_SERVICE_KEY
 //
 // Cost: ~$0.001/day (Haiku, ~10 articles at ~100 tokens each)
@@ -132,6 +135,20 @@ async function publishToGlobe(supabase, ev) {
   return !error;
 }
 
+// ── Build a log entry object ───────────────────────────────────────────────────
+function makeLogEntry(ev, action, reason) {
+  return {
+    action:    action,
+    reason:    reason,
+    title:     (ev.title    || '').slice(0, 300),
+    source:    (ev.source   || '').slice(0, 100),
+    severity:  ev.severity  || null,
+    type:      ev.type      || null,
+    queue_id:  ev.queueId   || null,
+    expires_at: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+  };
+}
+
 // ── Main handler ──────────────────────────────────────────────────────────────
 exports.handler = async function(event) {
   if (event.httpMethod === 'OPTIONS') return { statusCode: 204, headers: CORS_HEADERS, body: '' };
@@ -150,8 +167,9 @@ exports.handler = async function(event) {
 
   const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 
-  const results = { approved: 0, rejected: 0, held: 0, adBlocked: 0 };
-  const needsAI = [];
+  const results   = { approved: 0, rejected: 0, held: 0, adBlocked: 0 };
+  const needsAI   = [];
+  const logEntries = [];
 
   // ── Pass 1: regex-only decisions ─────────────────────────────────────────────
   for (const ev of events) {
@@ -161,6 +179,7 @@ exports.handler = async function(event) {
     if (AD_SIGNAL_RE.test(text)) {
       results.adBlocked++;
       results.rejected++;
+      logEntries.push(makeLogEntry(ev, 'rejected', 'AD_SIGNAL'));
       if (ev.queueId) {
         await supabase.from('argus_event_queue')
           .update({ status: 'denied', auto_reject_reason: 'AD_SIGNAL', reviewed_at: new Date().toISOString() })
@@ -178,6 +197,7 @@ exports.handler = async function(event) {
       const published = await publishToGlobe(supabase, ev);
       if (published) {
         results.approved++;
+        logEntries.push(makeLogEntry(ev, 'approved', 'AUTO_APPROVE'));
         if (ev.queueId) {
           await supabase.from('argus_event_queue')
             .update({ status: 'approved', reviewed_at: new Date().toISOString() })
@@ -212,6 +232,7 @@ exports.handler = async function(event) {
         if (action === 'approve') {
           const published = await publishToGlobe(supabase, ev);
           if (published) results.approved++;
+          logEntries.push(makeLogEntry(ev, 'approved', 'AI_APPROVE'));
           if (ev.queueId) {
             await supabase.from('argus_event_queue')
               .update({ status: 'approved', reviewed_at: new Date().toISOString() })
@@ -219,6 +240,7 @@ exports.handler = async function(event) {
           }
         } else if (action === 'reject') {
           results.rejected++;
+          logEntries.push(makeLogEntry(ev, 'rejected', 'AI_REJECT'));
           if (ev.queueId) {
             await supabase.from('argus_event_queue')
               .update({ status: 'denied', auto_reject_reason: 'AI_REJECT', reviewed_at: new Date().toISOString() })
@@ -226,6 +248,7 @@ exports.handler = async function(event) {
           }
         } else {
           results.held++;
+          logEntries.push(makeLogEntry(ev, 'held', 'AI_HOLD'));
           // Status stays 'pending' — admin will see it in the queue
         }
       }
@@ -237,12 +260,27 @@ exports.handler = async function(event) {
       );
     } else {
       // Cap reached — hold everything for manual review
+      needsAI.forEach(function(ev) { logEntries.push(makeLogEntry(ev, 'held', 'AI_CAP_HOLD')); });
       results.held += needsAI.length;
       console.log('[news-moderator] AI daily cap reached — holding', needsAI.length, 'events for review');
     }
   } else {
+    needsAI.forEach(function(ev) { logEntries.push(makeLogEntry(ev, 'held', 'AI_HOLD')); });
     results.held += needsAI.length;
   }
+
+  // ── Write audit log entries ───────────────────────────────────────────────────
+  if (logEntries.length) {
+    const { error: logErr } = await supabase.from('argus_auto_mod_log').insert(logEntries);
+    if (logErr) console.warn('[news-moderator] audit log insert error:', logErr.message);
+  }
+
+  // ── Prune expired log entries (non-critical, fire-and-forget) ────────────────
+  supabase.from('argus_auto_mod_log')
+    .delete()
+    .lt('expires_at', new Date().toISOString())
+    .then(function() {})
+    .catch(function() {});
 
   console.log('[news-moderator] done —', JSON.stringify(results));
   return respond(200, { processed: events.length, ...results });

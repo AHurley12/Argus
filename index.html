@@ -207,6 +207,7 @@
       <button class="admin-tab"        data-pane="um"  onclick="ArgusAdmin.switchTab('um')">USERS</button>
       <button class="admin-tab"        data-pane="ar"  onclick="ArgusAdmin.switchTab('ar')">REQUESTS <span id="ar-badge" style="display:none;background:#ff9900;color:#040d18;font-size:7px;padding:1px 4px;margin-left:4px;font-weight:700;"></span></button>
       <button class="admin-tab"        data-pane="hs"  onclick="ArgusAdmin.switchTab('hs')">HISTORY</button>
+      <button class="admin-tab"        data-pane="ml"  onclick="ArgusAdmin.switchTab('ml')">AUTO-MOD LOG</button>
     </div>
     <div id="admin-body">
       <div id="admin-pane-eq" class="admin-pane active">
@@ -229,6 +230,12 @@
         <button class="admin-refresh-btn" onclick="ArgusAdmin.clearHistory()" style="border-color:#cc2200;color:#cc2200;margin-left:6px;">✕ CLEAR HISTORY</button>
         <div class="admin-status" id="hs-status"></div>
         <div id="hs-list"></div>
+      </div>
+      <div id="admin-pane-ml" class="admin-pane">
+        <button class="admin-refresh-btn" onclick="ArgusAdmin.loadAutoModLog()">↺ REFRESH</button>
+        <button class="admin-refresh-btn" onclick="ArgusAdmin.exportAutoModLog()" style="margin-left:6px;border-color:#3a6a8a;color:#3a6a8a;">⬇ EXPORT .MD</button>
+        <div class="admin-status" id="ml-status"></div>
+        <div id="ml-list"></div>
       </div>
     </div>
   </div>
@@ -8482,6 +8489,7 @@ window.ArgusAdmin = (function() {
       p.classList.toggle('active', p.id === 'admin-pane-' + pane);
     });
     if (pane === 'hs') loadHistory();
+    if (pane === 'ml') loadAutoModLog();
   }
 
   // ── Confidence + Bias scoring ──────────────────────────────────────────────
@@ -9480,6 +9488,120 @@ window.ArgusAdmin = (function() {
     setTimeout(function() { card.classList.remove('is-dupe-highlight'); }, 2800);
   }
 
+  // ── Auto-mod audit log — load and display ────────────────────────────────────
+  // Fetches argus_auto_mod_log, filters client-side expired rows, renders cards.
+  // Admin/owner only.
+  function loadAutoModLog() {
+    var tier = window.ArgusSession ? window.ArgusSession.tier : 'viewer';
+    if (tier !== 'admin' && tier !== 'owner') return;
+    var list   = document.getElementById('ml-list');
+    var status = document.getElementById('ml-status');
+    if (!list) return;
+    status.textContent = 'Loading...';
+
+    sbFetch('/rest/v1/argus_auto_mod_log?select=*&order=created_at.desc&limit=200')
+    .then(function(r) { return r.json(); })
+    .then(function(rows) {
+      if (!Array.isArray(rows)) rows = [];
+      var now = Date.now();
+      rows = rows.filter(function(r) { return !r.expires_at || new Date(r.expires_at).getTime() > now; });
+
+      var counts = { approved: 0, rejected: 0, held: 0 };
+      rows.forEach(function(r) { if (counts[r.action] !== undefined) counts[r.action]++; });
+
+      status.textContent = rows.length + ' entr' + (rows.length !== 1 ? 'ies' : 'y') +
+        ' — ✓ ' + counts.approved + '  ✕ ' + counts.rejected + '  ⏸ ' + counts.held;
+
+      if (!rows.length) {
+        list.innerHTML = '<div style="font-size:10px;color:#1a4a70;padding:12px 0;text-align:center;letter-spacing:2px;">NO AUTO-MOD ENTRIES</div>';
+        return;
+      }
+
+      var ACTION_COLOR = { approved: '#00cc66', rejected: '#cc2200', held: '#ff9900' };
+      var ACTION_LABEL = { approved: '✓ APPROVED', rejected: '✕ REJECTED', held: '⏸ HELD' };
+
+      list.innerHTML = rows.map(function(row) {
+        var col  = ACTION_COLOR[row.action] || '#3a6a8a';
+        var lbl  = ACTION_LABEL[row.action] || row.action.toUpperCase();
+        var ts   = row.created_at ? new Date(row.created_at).toLocaleString() : '—';
+        return '<div style="border:1px solid #0f2d48;border-left:3px solid ' + col + ';background:rgba(7,21,37,0.5);margin-bottom:5px;padding:7px 10px;">' +
+          '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:3px;">' +
+            '<span style="font-size:8px;letter-spacing:1px;color:' + col + ';">' + lbl + '</span>' +
+            (row.reason   ? '<span style="font-size:7px;color:#1a4a70;padding:1px 4px;border:1px solid #1a4a7055;">' + row.reason + '</span>' : '') +
+            (row.severity ? '<span style="font-size:7px;color:#1a4a70;">' + row.severity + '</span>' : '') +
+            (row.type     ? '<span style="font-size:7px;color:#1a4a7099;">' + row.type + '</span>' : '') +
+            '<span style="font-size:7px;color:#1a4a70;margin-left:auto;">' + ts + '</span>' +
+          '</div>' +
+          '<div style="font-size:10px;color:#7aafcc;">' + (row.title || '—') + '</div>' +
+          (row.source ? '<div style="font-size:8px;color:#2a4a6a;margin-top:2px;">' + row.source + '</div>' : '') +
+        '</div>';
+      }).join('');
+    })
+    .catch(function(e) { status.textContent = 'Error: ' + e.message; });
+  }
+
+  // ── Export auto-mod audit log as a .md file ───────────────────────────────────
+  // Fetches up to 1000 entries, formats as Markdown, triggers browser download.
+  // Admin/owner only.
+  function exportAutoModLog() {
+    var tier = window.ArgusSession ? window.ArgusSession.tier : 'viewer';
+    if (tier !== 'admin' && tier !== 'owner') return;
+
+    sbFetch('/rest/v1/argus_auto_mod_log?select=*&order=created_at.desc&limit=1000')
+    .then(function(r) { return r.json(); })
+    .then(function(rows) {
+      if (!Array.isArray(rows)) rows = [];
+      var now = Date.now();
+      rows = rows.filter(function(r) { return !r.expires_at || new Date(r.expires_at).getTime() > now; });
+
+      var counts = { approved: 0, rejected: 0, held: 0 };
+      rows.forEach(function(r) { if (counts[r.action] !== undefined) counts[r.action]++; });
+
+      var lines = [
+        '# Argus Auto-Moderation Log',
+        '',
+        'Generated: ' + new Date().toUTCString(),
+        '',
+        '## Summary',
+        '',
+        '- **Total entries:** ' + rows.length,
+        '- **Approved:** ' + counts.approved,
+        '- **Rejected:** ' + counts.rejected,
+        '- **Held for review:** ' + counts.held,
+        '',
+        '---',
+        '',
+        '## Decisions',
+        '',
+      ];
+
+      rows.forEach(function(row) {
+        var actionLabel = { approved: 'APPROVED', rejected: 'REJECTED', held: 'HELD' }[row.action] || row.action.toUpperCase();
+        var ts = row.created_at ? new Date(row.created_at).toUTCString() : 'unknown';
+        lines.push('### ' + ts + ' — ' + actionLabel);
+        lines.push('');
+        if (row.title)    lines.push('**Title:** ' + row.title);
+        if (row.source)   lines.push('**Source:** ' + row.source);
+        if (row.severity) lines.push('**Severity:** ' + row.severity);
+        if (row.type)     lines.push('**Type:** ' + row.type);
+        if (row.reason)   lines.push('**Reason:** ' + row.reason);
+        if (row.queue_id) lines.push('**Queue ID:** `' + row.queue_id + '`');
+        lines.push('');
+        lines.push('---');
+        lines.push('');
+      });
+
+      var md   = lines.join('\n');
+      var blob = new Blob([md], { type: 'text/markdown' });
+      var a    = document.createElement('a');
+      a.href     = URL.createObjectURL(blob);
+      a.download = 'argus-auto-mod-log-' + new Date().toISOString().slice(0, 10) + '.md';
+      a.click();
+      URL.revokeObjectURL(a.href);
+    })
+    .catch(function(e) { alert('Export failed: ' + e.message); });
+  }
+
   // ── Extend event expiry by 7 days ────────────────────────────────────────────
   // Patches expires_at on the argus_event_queue row. The permanent_events row
   // is updated separately via permanentAction → UPDATE SITE (re-approve).
@@ -9508,7 +9630,7 @@ window.ArgusAdmin = (function() {
     .catch(function(e) { alert('Extend failed: ' + e.message); });
   }
 
-  return { toggle: toggle, switchTab: switchTab, loadUsers: loadUsers, loadQueue: loadQueue, queueAction: queueAction, approveEvent: approveEvent, setTier: setTier, loadRequests: loadRequests, requestAction: requestAction, permanentAction: permanentAction, _reloadPermanent: _reloadPermanent, _plotAnalystPin: _plotAnalystPin, removeAnalystPin: removeAnalystPin, loadHistory: loadHistory, clearHistory: clearHistory, deletePermanentEvent: deletePermanentEvent, deletePermanentByTitle: deletePermanentByTitle, highlightDupe: highlightDupe, _inlineConfirmPerm: _inlineConfirmPerm, extendExpiry: extendExpiry, boot: boot };
+  return { toggle: toggle, switchTab: switchTab, loadUsers: loadUsers, loadQueue: loadQueue, queueAction: queueAction, approveEvent: approveEvent, setTier: setTier, loadRequests: loadRequests, requestAction: requestAction, permanentAction: permanentAction, _reloadPermanent: _reloadPermanent, _plotAnalystPin: _plotAnalystPin, removeAnalystPin: removeAnalystPin, loadHistory: loadHistory, clearHistory: clearHistory, deletePermanentEvent: deletePermanentEvent, deletePermanentByTitle: deletePermanentByTitle, highlightDupe: highlightDupe, _inlineConfirmPerm: _inlineConfirmPerm, extendExpiry: extendExpiry, loadAutoModLog: loadAutoModLog, exportAutoModLog: exportAutoModLog, boot: boot };
 })();
 </script>
 

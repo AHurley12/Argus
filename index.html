@@ -4310,6 +4310,11 @@ function showLoadingState() {
 // Economic (lower weight): trade, energy, market disruption
 var RELEVANT_TAGS = /conflict|war|military|attack|casualties|killed|wounded|displacement|refugee|famine|humanitarian|massacre|airstrike|bombing|terror|coup|geopolit|sanction|tariff|trade|oil|gas|energy|inflation|recession|economy|market|supply.chain|shipping|logistics|disaster|cyber|embargo/i;
 
+// ── Advertisement / promotional content filter ────────────────────────────────
+// Blocks articles that are promotional offers, VPN ads, or clickbait deals
+// regardless of any geopolitical keyword overlap.
+var AD_SIGNAL_RE = /\b(?:\d+\s*%\s*off|get\s+up\s+to|expressvpn|nordvpn|surfshark|protonvpn|cyberghost|ipvanish|windscribe|privateinternetaccess|vpn\s+deal|vpn\s+discount|only\s+available\s+in\s+corporate|corporate\s+plan[s]?|perks\s+thrown\s+in|privacy\s+tool[s]?|subscribe\s+now|sign\s+up\s+now|free\s+trial|limited[\s-]time\s+offer|exclusive\s+offer|click\s+here|sponsored\s+content|this\s+is\s+an\s+advertisement|promo\s+code|coupon\s+code|discount\s+code|use\s+code\s+\w+)\b/i;
+
 // ── Type classifier — count-based, most-hits-wins, first-keyword tie-break ───
 // Each keyword belongs to exactly ONE category. No cross-category overlaps.
 var TYPE_KEYWORDS = {
@@ -4613,6 +4618,10 @@ function scorePlotPriority(ev) {
     if (ev._sentiment < -50) raw += 10;
     if (ev._sentiment >  40) raw -= 8;
   }
+  // Sensationalism penalty: clickbait language from unknown/unverified sources
+  // reduces score so genuine breaking news always ranks higher.
+  var SENSATIONALISM_RE = /\b(?:you won't believe|shocking|explosive reveal|bombshell|game[\s-]changer|stunning development|mind[\s-]blowing|unbelievable|went viral|breaking exclusive|this changes everything)\b/i;
+  if (SENSATIONALISM_RE.test(full) && sourceBoost === 0) raw -= 15;
   return Math.max(0, Math.min(120, raw));
 }
 
@@ -5115,11 +5124,12 @@ async function fetchAndClassify() {
   var articles = data.results || [];
   if (!articles.length) throw new Error('NewsData: no results');
 
-  // Filter: remove API-flagged dupes and irrelevant articles
+  // Filter: remove API-flagged dupes, advertisements, and irrelevant articles
   var filtered = articles.filter(function(a) {
     if (a.duplicate) return false;
     var tags = Array.isArray(a.ai_tag) ? a.ai_tag.join(' ') : (a.ai_tag || '');
     var full  = (a.title || '') + ' ' + (a.description || '') + ' ' + tags;
+    if (AD_SIGNAL_RE.test(full)) { console.log('ARGUS: blocked ad/promo article —', (a.title || '').slice(0, 60)); return false; }
     return RELEVANT_TAGS.test(full);
   });
 
@@ -5253,25 +5263,51 @@ function autoSuggestTopEvents(classified) {
           'apikey':       SUPA_ANON_GDELT,
           'Authorization':'Bearer ' + token,
           'Content-Type': 'application/json',
-          'Prefer':       'return=minimal'
+          'Prefer':       'return=representation'
         },
         body: JSON.stringify(payload)
       })
       .then(function(r) {
-        if (r.ok) {
-          // Mark title as submitted today
-          var tKey = (ev.title || '').slice(0, 80).toLowerCase();
-          submitted[tKey] = 1;
-          localStorage.setItem(dedupKey, JSON.stringify(submitted));
-          submitCount++;
-          localStorage.setItem(AUTO_SUGGEST_LS_KEY, String(alreadyDone + submitCount));
-          console.log('AutoSuggest: queued [' + ev.severity + '] ' + ev.title.slice(0, 60));
-        } else {
-          r.text().then(function(t) { console.warn('AutoSuggest: submit failed (' + r.status + '):', t.slice(0,80)); });
-        }
+        return r.ok ? r.json() : r.text().then(function(t) { throw new Error(r.status + ': ' + t.slice(0,80)); });
+      })
+      .then(function(rows) {
+        var inserted = Array.isArray(rows) ? rows[0] : rows;
+        var queueId  = inserted && inserted.id;
+
+        // Mark title as submitted today
+        var tKey = (ev.title || '').slice(0, 80).toLowerCase();
+        submitted[tKey] = 1;
+        localStorage.setItem(dedupKey, JSON.stringify(submitted));
+        submitCount++;
+        localStorage.setItem(AUTO_SUGGEST_LS_KEY, String(alreadyDone + submitCount));
+        console.log('AutoSuggest: queued [' + ev.severity + '] ' + ev.title.slice(0, 60));
+
+        // ── Hand off to AI curation agent (fire-and-forget) ──────────────────
+        // Passes queue ID so moderator can update status without a title lookup.
+        fetch('/.netlify/functions/news-moderator', {
+          method:  'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            events: [{
+              queueId:  queueId,
+              title:    ev.title    || '',
+              severity: ev.severity || 'WATCH',
+              type:     ev.type     || 'POLICY',
+              source:   ev.source   || '',
+              impact:   ev.impact   || '',
+              link:     ev.link     || '',
+              lat:      ev.lat != null ? ev.lat : null,
+              lon:      ev.lon != null ? ev.lon : null,
+              region:   ev.region   || ev.regionRaw || '',
+            }]
+          })
+        }).then(function(mr) {
+          if (!mr.ok) console.warn('AutoSuggest: moderator call failed (' + mr.status + ')');
+          else mr.json().then(function(md) { console.log('AutoSuggest: moderator —', JSON.stringify(md)); });
+        }).catch(function(e) { console.warn('AutoSuggest: moderator error:', e.message); });
       })
       .catch(function(err) {
-        console.warn('AutoSuggest: network error:', err.message);
+        console.warn('AutoSuggest: submit failed —', err.message);
       });
     }, i * 600);
   });
@@ -8102,7 +8138,7 @@ ArgusMarket.init();
   initSession().then(function() {
     // Load permanent events for all users after session ready
     var token = window.ArgusSession && window.ArgusSession.token;
-    fetch(SUPABASE_URL + '/rest/v1/argus_permanent_events?select=*&order=created_at.desc', {
+    fetch(SUPABASE_URL + '/rest/v1/argus_permanent_events?select=*&or=(expires_at.is.null,expires_at.gt.' + new Date().toISOString() + ')&order=created_at.desc', {
       headers: {
         'apikey': SUPABASE_ANON,
         'Authorization': 'Bearer ' + (token || SUPABASE_ANON),
@@ -8129,17 +8165,31 @@ ArgusMarket.init();
           lon:         ev.location && ev.location.lon ? parseFloat(ev.location.lon) : null,
         };
       });
+      // ── 40-event globe cap: priority sort then slice ─────────────────────────
+      // Priority: severity (CRITICAL→LOW), then type (CONFLICT→ECONOMIC→other), RNG tie-break.
+      var _SEV_RANK  = { CRITICAL: 0, WARNING: 1, WATCH: 2, LOW: 3 };
+      var _TYPE_RANK = { CONFLICT: 0, ECONOMIC: 1 };
+      classified.sort(function(a, b) {
+        var sa = _SEV_RANK[a.severity]  !== undefined ? _SEV_RANK[a.severity]  : 4;
+        var sb = _SEV_RANK[b.severity]  !== undefined ? _SEV_RANK[b.severity]  : 4;
+        if (sa !== sb) return sa - sb;
+        var ta = _TYPE_RANK[a.type] !== undefined ? _TYPE_RANK[a.type] : 2;
+        var tb = _TYPE_RANK[b.type] !== undefined ? _TYPE_RANK[b.type] : 2;
+        if (ta !== tb) return ta - tb;
+        return Math.random() - 0.5;
+      });
+      var toPlot = classified.slice(0, 40);
       var existing = window._currentEvents || [];
       var merged = classified.concat(existing.filter(function(e) { return !e.isPermanent; }));
       window._currentEvents = merged;
-      // Plot globe markers for permanent events with coordinates
+      // Plot globe markers for permanent events with coordinates (capped at 40)
       var plotAttempts = 0;
       var plotInterval = setInterval(function() {
         plotAttempts++;
         if (plotAttempts > 30) { clearInterval(plotInterval); return; }
         if (!window.ArgusGlobe || !window.ArgusGlobe.eventMarkerGroup) return;
         clearInterval(plotInterval);
-        if (window._plotPermanentMarkers) window._plotPermanentMarkers(classified);
+        if (window._plotPermanentMarkers) window._plotPermanentMarkers(toPlot);
       }, 500);
     })
     .catch(function() {});
@@ -8563,6 +8613,21 @@ window.ArgusAdmin = (function() {
             '<div class="eq-review-hint">✎ VERIFY COORDINATES &amp; RISK LEVEL BEFORE APPROVAL</div>'
           : '';
 
+        // ── TTL countdown for approved/held events ────────────────────────────
+        var expiryHtml = '';
+        if (!isPending && ev.expires_at) {
+          var _expMs   = new Date(ev.expires_at).getTime() - Date.now();
+          var _expDays = Math.floor(_expMs / 86400000);
+          var _expHrs  = Math.floor((_expMs % 86400000) / 3600000);
+          var _expCol  = _expMs < 0 ? '#ff4422' : _expMs < 86400000 ? '#ff9900' : '#3a6a8a';
+          var _expLbl  = _expMs < 0 ? 'EXPIRED' : (_expDays > 0 ? _expDays + 'd ' : '') + _expHrs + 'h';
+          expiryHtml = '<div style="font-size:8px;letter-spacing:1px;color:' + _expCol + ';margin-top:3px;display:flex;align-items:center;gap:6px;">' +
+            '⏱ ' + _expLbl +
+            '<button class="eq-btn" style="font-size:7px;padding:2px 6px;border-color:#0a4a7a;color:#3a8ac4;" ' +
+              'onclick="ArgusAdmin.extendExpiry(\'' + ev.id + '\')">EXTEND 7D</button>' +
+            '</div>';
+        }
+
         var approveBtn = isPending
           ? '<button class="eq-btn approve" onclick="ArgusAdmin.approveEvent(\'' + ev.id + '\')">✓ APPROVE → PUBLISH</button>'
           : '<button class="eq-btn approve" onclick="ArgusAdmin.queueAction(\'' + ev.id + '\',\'approved\')">✓ +7 DAYS</button>';
@@ -8591,6 +8656,7 @@ window.ArgusAdmin = (function() {
           srcLink +
           (ev.data && ev.data.impact ? '<div class="eq-impact">' + (ev.data.impact + '').slice(0, 120) + '</div>' : '') +
           '<div class="eq-meta"><span>📍 ' + loc + '</span><span>🔑 ' + kw + '</span></div>' +
+          expiryHtml +
           editFields +
           '<div class="eq-scores">' +
             '<div><div style="font-size:8px;letter-spacing:1px;color:#3a6a8a;margin-bottom:3px;">CONFIDENCE</div>' + scoreBar(scores.conf, false) + '</div>' +
@@ -8806,6 +8872,9 @@ window.ArgusAdmin = (function() {
       if (!ev) throw new Error('Event record not found in queue');
 
       // Write admin-verified event to permanent_events → becomes visible on globe
+      // Set expires_at based on severity: CRITICAL 7d, WARNING 5d, WATCH 3d, LOW 2d
+      var _TTL_DAYS = { CRITICAL: 7, WARNING: 5, WATCH: 3, LOW: 2 };
+      var _expiresAt = new Date(Date.now() + (_TTL_DAYS[sev] || 3) * 24 * 60 * 60 * 1000).toISOString();
       return sbFetch('/rest/v1/argus_permanent_events', {
         method: 'POST',
         headers: { 'Prefer': 'return=minimal' },
@@ -8822,6 +8891,7 @@ window.ArgusAdmin = (function() {
             url:      (ev.data && (ev.data.url || ev.data.link)) || ev.source_url || '',
           },
           created_by: window.ArgusSession ? window.ArgusSession.email : 'admin',
+          expires_at: _expiresAt,
         })
       });
     })
@@ -9110,7 +9180,7 @@ window.ArgusAdmin = (function() {
 
   // Reload permanent events and merge into live feed
   function _reloadPermanent() {
-    sbFetch('/rest/v1/argus_permanent_events?select=*&order=created_at.desc')
+    sbFetch('/rest/v1/argus_permanent_events?select=*&or=(expires_at.is.null,expires_at.gt.' + new Date().toISOString() + ')&order=created_at.desc')
     .then(function(r) { return r.json(); })
     .then(function(rows) {
       if (!rows.length) return;
@@ -9162,11 +9232,25 @@ window.ArgusAdmin = (function() {
         };
       });
 
+      // ── 40-event globe cap: priority sort then slice ─────────────────────────
+      var _SR  = { CRITICAL: 0, WARNING: 1, WATCH: 2, LOW: 3 };
+      var _TR  = { CONFLICT: 0, ECONOMIC: 1 };
+      classified.sort(function(a, b) {
+        var sa = _SR[a.severity] !== undefined ? _SR[a.severity] : 4;
+        var sb = _SR[b.severity] !== undefined ? _SR[b.severity] : 4;
+        if (sa !== sb) return sa - sb;
+        var ta = _TR[a.type] !== undefined ? _TR[a.type] : 2;
+        var tb = _TR[b.type] !== undefined ? _TR[b.type] : 2;
+        if (ta !== tb) return ta - tb;
+        return Math.random() - 0.5;
+      });
+      var toPlot = classified.slice(0, 40);
+
       // Refresh feed and globe markers
       var existing = window._currentEvents || [];
       var merged = classified.concat(existing.filter(function(e) { return !e.isPermanent; }));
       window._currentEvents = merged;
-      if (window._plotPermanentMarkers) window._plotPermanentMarkers(classified);
+      if (window._plotPermanentMarkers) window._plotPermanentMarkers(toPlot);
     })
     .catch(function(e) { console.warn('Permanent events load error:', e.message); });
   }
@@ -9396,7 +9480,35 @@ window.ArgusAdmin = (function() {
     setTimeout(function() { card.classList.remove('is-dupe-highlight'); }, 2800);
   }
 
-  return { toggle: toggle, switchTab: switchTab, loadUsers: loadUsers, loadQueue: loadQueue, queueAction: queueAction, approveEvent: approveEvent, setTier: setTier, loadRequests: loadRequests, requestAction: requestAction, permanentAction: permanentAction, _reloadPermanent: _reloadPermanent, _plotAnalystPin: _plotAnalystPin, removeAnalystPin: removeAnalystPin, loadHistory: loadHistory, clearHistory: clearHistory, deletePermanentEvent: deletePermanentEvent, deletePermanentByTitle: deletePermanentByTitle, highlightDupe: highlightDupe, _inlineConfirmPerm: _inlineConfirmPerm, boot: boot };
+  // ── Extend event expiry by 7 days ────────────────────────────────────────────
+  // Patches expires_at on the argus_event_queue row. The permanent_events row
+  // is updated separately via permanentAction → UPDATE SITE (re-approve).
+  function extendExpiry(id) {
+    var newExpiry = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    sbFetch('/rest/v1/argus_event_queue?id=eq.' + id, {
+      method: 'PATCH',
+      headers: { 'Prefer': 'return=minimal' },
+      body: JSON.stringify({ expires_at: newExpiry, next_review: newExpiry })
+    })
+    .then(function(r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      // Also extend the permanent_events row (same title lookup)
+      sbFetch('/rest/v1/argus_event_queue?id=eq.' + id + '&select=data')
+      .then(function(r2) { return r2.json(); })
+      .then(function(rows) {
+        var title = rows[0] && rows[0].data && rows[0].data.title;
+        if (!title) { loadQueue(); return; }
+        sbFetch('/rest/v1/argus_permanent_events?data->>title=eq.' + encodeURIComponent(title), {
+          method: 'PATCH',
+          headers: { 'Prefer': 'return=minimal' },
+          body: JSON.stringify({ expires_at: newExpiry })
+        }).then(function() { loadQueue(); }).catch(function() { loadQueue(); });
+      }).catch(function() { loadQueue(); });
+    })
+    .catch(function(e) { alert('Extend failed: ' + e.message); });
+  }
+
+  return { toggle: toggle, switchTab: switchTab, loadUsers: loadUsers, loadQueue: loadQueue, queueAction: queueAction, approveEvent: approveEvent, setTier: setTier, loadRequests: loadRequests, requestAction: requestAction, permanentAction: permanentAction, _reloadPermanent: _reloadPermanent, _plotAnalystPin: _plotAnalystPin, removeAnalystPin: removeAnalystPin, loadHistory: loadHistory, clearHistory: clearHistory, deletePermanentEvent: deletePermanentEvent, deletePermanentByTitle: deletePermanentByTitle, highlightDupe: highlightDupe, _inlineConfirmPerm: _inlineConfirmPerm, extendExpiry: extendExpiry, boot: boot };
 })();
 </script>
 

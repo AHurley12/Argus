@@ -1,0 +1,249 @@
+// netlify/functions/news-moderator.js
+// AI-powered news curation agent for Argus.
+//
+// Accepts a batch of classified news events from autoSuggestTopEvents() and
+// makes approve / reject / hold decisions for each one.
+//
+// Decision pipeline per article (in order):
+//   1. REGEX REJECT  — AD_SIGNAL_RE match → reject silently (no AI call)
+//   2. AUTO-APPROVE  — Tier 1/2 source + CRITICAL/WARNING + has coords → approve immediately
+//   3. AI CLASSIFY   — Claude Haiku decides approve / reject / hold for everything else
+//
+// On APPROVE: writes to argus_permanent_events with TTL based on severity.
+// On REJECT:  deletes the queue row (or sets status=denied if already in DB).
+// On HOLD:    leaves queue row as pending for human review.
+//
+// Env vars required: ANTHROPIC_KEY, SUPABASE_URL, SUPABASE_SERVICE_KEY
+//
+// Cost: ~$0.001/day (Haiku, ~10 articles at ~100 tokens each)
+// Daily cap: 50 AI calls/day (shared with classify_usage table)
+
+'use strict';
+
+const { createClient } = require('@supabase/supabase-js');
+
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY;
+const ANTHROPIC_KEY = process.env.ANTHROPIC_KEY;
+
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  'Content-Type': 'application/json',
+};
+
+// ── TTL days by severity ───────────────────────────────────────────────────────
+const TTL_DAYS = { CRITICAL: 7, WARNING: 5, WATCH: 3, LOW: 2 };
+
+// ── Tier 1 / Tier 2 sources (matches client-side lists) ──────────────────────
+const TIER1 = ['associated press','ap news','reuters','agence france-presse','afp','bbc news','bbc','pbs newshour','deutsche welle','dw','cbc news','nhk world','nhk'];
+const TIER2 = ['financial times','the globe and mail','nos news','abc news australia','channel newsasia','the hindu','south china morning post','al jazeera english','al jazeera'];
+
+function sourceTier(source) {
+  if (!source) return 0;
+  const s = source.toLowerCase();
+  if (TIER1.some(t => s.includes(t) || t.includes(s))) return 1;
+  if (TIER2.some(t => s.includes(t) || t.includes(s))) return 2;
+  return 0;
+}
+
+// ── Advertisement / promotional content patterns (mirrors client-side) ─────────
+const AD_SIGNAL_RE = /\b(?:\d+\s*%\s*off|get\s+up\s+to|expressvpn|nordvpn|surfshark|protonvpn|cyberghost|ipvanish|windscribe|privateinternetaccess|vpn\s+deal|vpn\s+discount|only\s+available\s+in\s+corporate|corporate\s+plan[s]?|perks\s+thrown\s+in|privacy\s+tool[s]?|subscribe\s+now|sign\s+up\s+now|free\s+trial|limited[\s-]time\s+offer|exclusive\s+offer|click\s+here|sponsored\s+content|this\s+is\s+an\s+advertisement|promo\s+code|coupon\s+code|discount\s+code|use\s+code\s+\w+)\b/i;
+
+function respond(statusCode, body) {
+  return { statusCode, headers: CORS_HEADERS, body: JSON.stringify(body) };
+}
+
+// ── Ask Haiku: is this real news or promotional/low-quality content? ──────────
+async function aiClassify(events) {
+  if (!ANTHROPIC_KEY || !events.length) return {};
+
+  // Build a compact numbered list (max 10 at a time)
+  const batch = events.slice(0, 10);
+  const list  = batch.map((e, i) =>
+    `${i + 1}. "${(e.title || '').slice(0, 100)}" [${e.severity || 'UNKNOWN'} / ${e.source || 'UNKNOWN'}]`
+  ).join('\n');
+
+  const payload = {
+    model:      'claude-haiku-4-5-20251001',
+    max_tokens: 300,
+    system:     'You are a geopolitical news quality gate. For each numbered article, decide: ' +
+                '"approve" (genuine breaking geopolitical/disaster/economic news), ' +
+                '"reject" (advertisement, promotional content, celebrity gossip, sports, tech product launch, fluff), or ' +
+                '"hold" (ambiguous — requires human review). ' +
+                'Reply ONLY with a JSON object: {"1":"approve","2":"reject",...} — no other text.',
+    messages: [{ role: 'user', content: list }],
+  };
+
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method:  'POST',
+    headers: {
+      'Content-Type':      'application/json',
+      'x-api-key':         ANTHROPIC_KEY,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(15000),
+  });
+
+  if (!res.ok) {
+    console.warn('[news-moderator] Haiku error:', res.status);
+    return {};
+  }
+
+  const data = await res.json();
+  const text = (data.content && data.content[0] && data.content[0].text) || '{}';
+  try {
+    const decisions = JSON.parse(text.match(/\{[\s\S]*\}/)[0]);
+    // Map 1-based index back to event id
+    const result = {};
+    batch.forEach((e, i) => {
+      result[e.queueId] = decisions[String(i + 1)] || 'hold';
+    });
+    return result;
+  } catch (err) {
+    console.warn('[news-moderator] Haiku parse error:', err.message, text.slice(0, 100));
+    return {};
+  }
+}
+
+// ── Write an approved event to argus_permanent_events ─────────────────────────
+async function publishToGlobe(supabase, ev) {
+  const ttl     = TTL_DAYS[ev.severity] || 3;
+  const expires = new Date(Date.now() + ttl * 24 * 60 * 60 * 1000).toISOString();
+
+  const { error } = await supabase.from('argus_permanent_events').insert({
+    source:    ev.source  || 'AUTO_SUGGEST',
+    category:  ev.type    || 'EVENT',
+    timestamp: new Date().toISOString(),
+    location:  ev.lat && ev.lon ? { lat: ev.lat, lon: ev.lon, country: ev.region || '' } : null,
+    data: {
+      title:    ev.title    || '',
+      severity: ev.severity || 'WATCH',
+      type:     ev.type     || 'POLICY',
+      impact:   ev.impact   || '',
+      url:      ev.link     || ev.url || '',
+    },
+    created_by: 'AUTO_MODERATOR',
+    expires_at: expires,
+  });
+
+  if (error) console.warn('[news-moderator] publish error:', error.message);
+  return !error;
+}
+
+// ── Main handler ──────────────────────────────────────────────────────────────
+exports.handler = async function(event) {
+  if (event.httpMethod === 'OPTIONS') return { statusCode: 204, headers: CORS_HEADERS, body: '' };
+  if (event.httpMethod !== 'POST')    return respond(405, { error: 'POST only' });
+
+  if (!SUPABASE_URL || !SUPABASE_KEY) {
+    return respond(503, { error: 'Supabase not configured' });
+  }
+
+  let body;
+  try { body = JSON.parse(event.body); }
+  catch { return respond(400, { error: 'Invalid JSON' }); }
+
+  const events = Array.isArray(body.events) ? body.events : [];
+  if (!events.length) return respond(200, { processed: 0 });
+
+  const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
+
+  const results = { approved: 0, rejected: 0, held: 0, adBlocked: 0 };
+  const needsAI = [];
+
+  // ── Pass 1: regex-only decisions ─────────────────────────────────────────────
+  for (const ev of events) {
+    const text = ((ev.title || '') + ' ' + (ev.impact || '') + ' ' + (ev.source || '')).toLowerCase();
+
+    // Auto-reject ads
+    if (AD_SIGNAL_RE.test(text)) {
+      results.adBlocked++;
+      results.rejected++;
+      if (ev.queueId) {
+        await supabase.from('argus_event_queue')
+          .update({ status: 'denied', auto_reject_reason: 'AD_SIGNAL', reviewed_at: new Date().toISOString() })
+          .eq('id', ev.queueId);
+      }
+      continue;
+    }
+
+    const tier = sourceTier(ev.source);
+    const isCriticalOrWarning = ev.severity === 'CRITICAL' || ev.severity === 'WARNING';
+    const hasCoords = ev.lat != null && ev.lon != null;
+
+    // Auto-approve: trusted source + high severity + geocoded
+    if (tier <= 2 && tier > 0 && isCriticalOrWarning && hasCoords) {
+      const published = await publishToGlobe(supabase, ev);
+      if (published) {
+        results.approved++;
+        if (ev.queueId) {
+          await supabase.from('argus_event_queue')
+            .update({ status: 'approved', reviewed_at: new Date().toISOString() })
+            .eq('id', ev.queueId);
+        }
+      } else {
+        // Fall through to AI if publish failed
+        needsAI.push(ev);
+      }
+      continue;
+    }
+
+    // Everything else goes to AI
+    needsAI.push(ev);
+  }
+
+  // ── Pass 2: AI decisions for ambiguous articles ───────────────────────────────
+  if (needsAI.length && ANTHROPIC_KEY) {
+    // Check daily cap (reuse classify_usage table)
+    const today = new Date().toISOString().slice(0, 10);
+    const { data: dailyRow } = await supabase.from('classify_usage')
+      .select('batch_count').eq('date', today).single();
+    const used = (dailyRow && dailyRow.batch_count) || 0;
+    const AI_DAILY_CAP = 50;
+
+    if (used < AI_DAILY_CAP) {
+      const decisions = await aiClassify(needsAI);
+
+      for (const ev of needsAI) {
+        const action = decisions[ev.queueId] || 'hold';
+
+        if (action === 'approve') {
+          const published = await publishToGlobe(supabase, ev);
+          if (published) results.approved++;
+          if (ev.queueId) {
+            await supabase.from('argus_event_queue')
+              .update({ status: 'approved', reviewed_at: new Date().toISOString() })
+              .eq('id', ev.queueId);
+          }
+        } else if (action === 'reject') {
+          results.rejected++;
+          if (ev.queueId) {
+            await supabase.from('argus_event_queue')
+              .update({ status: 'denied', auto_reject_reason: 'AI_REJECT', reviewed_at: new Date().toISOString() })
+              .eq('id', ev.queueId);
+          }
+        } else {
+          results.held++;
+          // Status stays 'pending' — admin will see it in the queue
+        }
+      }
+
+      // Increment daily cap
+      await supabase.from('classify_usage').upsert(
+        { date: today, batch_count: used + 1 },
+        { onConflict: 'date' }
+      );
+    } else {
+      // Cap reached — hold everything for manual review
+      results.held += needsAI.length;
+      console.log('[news-moderator] AI daily cap reached — holding', needsAI.length, 'events for review');
+    }
+  } else {
+    results.held += needsAI.length;
+  }
+
+  console.log('[news-moderator] done —', JSON.stringify(results));
+  return respond(200, { processed: events.length, ...results });
+};

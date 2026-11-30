@@ -8536,7 +8536,7 @@ window.ArgusAdmin = (function() {
     // Also fetch permanent events directly so publishedItems never depends on _permanentPins timing
     Promise.all([
       sbFetch('/rest/v1/argus_event_queue?select=*&status=in.(pending,approved,held)&order=created_at.desc&limit=50').then(function(r) { return r.json(); }),
-      sbFetch('/rest/v1/argus_permanent_events?select=id,data,location,source,category&order=created_at.desc').then(function(r) { return r.json(); }).catch(function() { return []; })
+      sbFetch('/rest/v1/argus_permanent_events?select=id,data,location,source,category&or=(expires_at.is.null,expires_at.gt.' + new Date().toISOString() + ')&order=created_at.desc').then(function(r) { return r.json(); }).catch(function() { return []; })
     ])
     .then(function(results) {
       var rows     = results[0];

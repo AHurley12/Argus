@@ -4322,6 +4322,26 @@ var RELEVANT_TAGS = /conflict|war|military|attack|casualties|killed|wounded|disp
 // regardless of any geopolitical keyword overlap.
 var AD_SIGNAL_RE = /\b(?:\d+\s*%\s*off|get\s+up\s+to|expressvpn|nordvpn|surfshark|protonvpn|cyberghost|ipvanish|windscribe|privateinternetaccess|vpn\s+deal|vpn\s+discount|only\s+available\s+in\s+corporate|corporate\s+plan[s]?|perks\s+thrown\s+in|privacy\s+tool[s]?|subscribe\s+now|sign\s+up\s+now|free\s+trial|limited[\s-]time\s+offer|exclusive\s+offer|click\s+here|sponsored\s+content|this\s+is\s+an\s+advertisement|promo\s+code|coupon\s+code|discount\s+code|use\s+code\s+\w+)\b/i;
 
+// ── Context-aware event TTL ───────────────────────────────────────────────────
+// Returns the number of days an event should remain on the globe.
+// Checks content keywords for ongoing-situation patterns before falling back
+// to severity defaults. Exception patterns override everything else.
+// Mirrors the same function in news-moderator.js and reassess-events.js.
+function computeTTL(title, impact, type, severity) {
+  var text = ((title || '') + ' ' + (impact || '')).toLowerCase();
+  if (/displaced?|internally displaced|\bidp\b|refugee|fleeing|mass exodus|evacuee/.test(text)) return 28;
+  if (/blockade|strait.*clos|port.*clos|naval.*block|maritime.*block|shipping.*block/.test(text)) return 21;
+  if (/\bembargo\b|\bsanctions\b|sanctioned|trade.*ban|export.*ban|import.*ban/.test(text)) return 21;
+  if (/\bfamine\b|epidemi[co]|endemic|prolonged.*drought|food.*insecurity/.test(text)) return 28;
+  if (/reconstruction|slow.*recov|delayed.*recov|ongoing.*recov|extended.*disast/.test(text)) return 21;
+  if (/ongoing.*conflict|active.*conflict|sustained.*attack|continued.*fight|\boccupation\b/.test(text)) return 14;
+  if (type === 'HUMANITARIAN') return 21;
+  if (severity === 'CRITICAL') return 7;
+  if (severity === 'WARNING')  return 5;
+  if (severity === 'WATCH')    return 3;
+  return 2;
+}
+
 // ── Type classifier — count-based, most-hits-wins, first-keyword tie-break ───
 // Each keyword belongs to exactly ONE category. No cross-category overlaps.
 var TYPE_KEYWORDS = {
@@ -8880,9 +8900,9 @@ window.ArgusAdmin = (function() {
       if (!ev) throw new Error('Event record not found in queue');
 
       // Write admin-verified event to permanent_events → becomes visible on globe
-      // Set expires_at based on severity: CRITICAL 7d, WARNING 5d, WATCH 3d, LOW 2d
-      var _TTL_DAYS = { CRITICAL: 7, WARNING: 5, WATCH: 3, LOW: 2 };
-      var _expiresAt = new Date(Date.now() + (_TTL_DAYS[sev] || 3) * 24 * 60 * 60 * 1000).toISOString();
+      // TTL is context-aware: displacement/blockades/etc. get longer windows.
+      var _ttlDays  = computeTTL((ev.data && ev.data.title) || '', (ev.data && ev.data.impact) || '', (ev.data && ev.data.type) || (ev.category || 'POLICY'), sev);
+      var _expiresAt = new Date(Date.now() + _ttlDays * 24 * 60 * 60 * 1000).toISOString();
       return sbFetch('/rest/v1/argus_permanent_events', {
         method: 'POST',
         headers: { 'Prefer': 'return=minimal' },
@@ -9150,10 +9170,10 @@ window.ArgusAdmin = (function() {
       if (!ev) throw new Error('Event not found');
 
       // Write to permanent events table
-      // Set expires_at based on severity — same TTL rules as approveEvent()
-      var _pmTTL     = { CRITICAL: 7, WARNING: 5, WATCH: 3, LOW: 2 };
+      // Set expires_at using context-aware TTL (same logic as approveEvent).
       var _pmSev     = (ev.data && ev.data.severity) || 'WATCH';
-      var _pmExpires = new Date(Date.now() + (_pmTTL[_pmSev] || 3) * 24 * 60 * 60 * 1000).toISOString();
+      var _pmTtl     = computeTTL((ev.data && ev.data.title) || '', (ev.data && ev.data.impact) || '', (ev.data && ev.data.type) || (ev.category || 'POLICY'), _pmSev);
+      var _pmExpires = new Date(Date.now() + _pmTtl * 24 * 60 * 60 * 1000).toISOString();
       return sbFetch('/rest/v1/argus_permanent_events', {
         method: 'POST',
         headers: { 'Prefer': 'return=minimal' },

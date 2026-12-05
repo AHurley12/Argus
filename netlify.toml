@@ -21,6 +21,15 @@
   schedule = "0 * * * *"
   timeout  = 120
 
+# ── Daily event lifecycle reassessment (runs at 02:00 UTC) ────────────────────
+# Extends ongoing events (blockades, displacement, conflicts) that match
+# exception patterns; lets routine events expire on their TTL.
+# After 3 auto-extensions, escalates to Claude Haiku for a final verdict.
+# Also prunes approved/denied event queue records older than 30 days.
+[functions."reassess-events"]
+  schedule = "0 2 * * *"
+  timeout  = 60
+
 [functions."fetch-traffic"]
   timeout = 26
 

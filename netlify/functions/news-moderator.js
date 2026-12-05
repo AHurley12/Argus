@@ -35,8 +35,21 @@ const CORS_HEADERS = {
   'Content-Type': 'application/json',
 };
 
-// ── TTL days by severity ───────────────────────────────────────────────────────
-const TTL_DAYS = { CRITICAL: 7, WARNING: 5, WATCH: 3, LOW: 2 };
+// ── Context-aware TTL (days) — mirrors client-side computeTTL ─────────────────
+function computeTTL(title, impact, type, severity) {
+  var text = ((title || '') + ' ' + (impact || '')).toLowerCase();
+  if (/displaced?|internally displaced|\bidp\b|refugee|fleeing|mass exodus|evacuee/.test(text)) return 28;
+  if (/blockade|strait.*clos|port.*clos|naval.*block|maritime.*block|shipping.*block/.test(text)) return 21;
+  if (/\bembargo\b|\bsanctions\b|sanctioned|trade.*ban|export.*ban|import.*ban/.test(text)) return 21;
+  if (/\bfamine\b|epidemi[co]|endemic|prolonged.*drought|food.*insecurity/.test(text)) return 28;
+  if (/reconstruction|slow.*recov|delayed.*recov|ongoing.*recov|extended.*disast/.test(text)) return 21;
+  if (/ongoing.*conflict|active.*conflict|sustained.*attack|continued.*fight|\boccupation\b/.test(text)) return 14;
+  if (type === 'HUMANITARIAN') return 21;
+  if (severity === 'CRITICAL') return 7;
+  if (severity === 'WARNING')  return 5;
+  if (severity === 'WATCH')    return 3;
+  return 2;
+}
 
 // ── Tier 1 / Tier 2 sources (matches client-side lists) ──────────────────────
 const TIER1 = ['associated press','ap news','reuters','agence france-presse','afp','bbc news','bbc','pbs newshour','deutsche welle','dw','cbc news','nhk world','nhk'];
@@ -112,7 +125,7 @@ async function aiClassify(events) {
 
 // ── Write an approved event to argus_permanent_events ─────────────────────────
 async function publishToGlobe(supabase, ev) {
-  const ttl     = TTL_DAYS[ev.severity] || 3;
+  const ttl     = computeTTL(ev.title, ev.impact, ev.type, ev.severity);
   const expires = new Date(Date.now() + ttl * 24 * 60 * 60 * 1000).toISOString();
 
   const { error } = await supabase.from('argus_permanent_events').insert({

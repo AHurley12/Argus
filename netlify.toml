@@ -57,6 +57,9 @@
 [functions."fetch-bdi"]
   timeout = 26
 
+[functions."news-moderator"]
+  timeout = 30
+
 [functions."calculate-risk"]
   timeout = 15
 

@@ -70,6 +70,41 @@ function respond(statusCode, body) {
   return { statusCode, headers: CORS_HEADERS, body: JSON.stringify(body) };
 }
 
+// ── Server-side geocoding via Nominatim ───────────────────────────────────────
+// Called for events where lat/lon are null but region string is present.
+// Nominatim rate limit: 1 req/sec — callers must stagger if batching.
+// Preference order: city > country > administrative > anything else.
+async function geocodeRegion(region) {
+  if (!region) return null;
+  try {
+    const q   = encodeURIComponent(region.trim());
+    const url = `https://nominatim.openstreetmap.org/search?q=${q}&format=json&limit=5&addressdetails=0`;
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'Argus-news-moderator/1.0 (geopolitical-intelligence-platform)' },
+      signal:  AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return null;
+    const hits = await res.json();
+    if (!hits || !hits.length) return null;
+
+    // Prefer city/town/village > country > administrative — avoids landmark bias
+    const PREF = ['city', 'town', 'village', 'municipality', 'country', 'administrative', 'state'];
+    let best = hits[0];
+    for (const hit of hits) {
+      const iCur  = PREF.indexOf(hit.type);
+      const iBest = PREF.indexOf(best.type);
+      if (iCur !== -1 && (iBest === -1 || iCur < iBest)) best = hit;
+    }
+    const lat = parseFloat(best.lat);
+    const lon = parseFloat(best.lon);
+    if (isNaN(lat) || isNaN(lon)) return null;
+    return { lat, lon };
+  } catch (err) {
+    console.warn('[news-moderator] geocode error for', region, ':', err.message);
+    return null;
+  }
+}
+
 // ── Ask Haiku: is this real news or promotional/low-quality content? ──────────
 async function aiClassify(events) {
   if (!ANTHROPIC_KEY || !events.length) return {};
@@ -183,6 +218,45 @@ exports.handler = async function(event) {
   const results   = { approved: 0, rejected: 0, held: 0, adBlocked: 0 };
   const needsAI   = [];
   const logEntries = [];
+
+  // ── Pass 0: server-side geocoding for events that arrived without coords ──────
+  // The browser submits events before async Nominatim calls complete, so lat/lon
+  // are often null. We resolve them here before the approve/reject decision.
+  // Cap at 10 geocode calls per invocation (11s max) to stay within the 26s timeout.
+  {
+    let geoDelay = 0;
+    let geoCount = 0;
+    // Prioritise CRITICAL/WARNING first so the auto-approve tier has coords
+    const sortedForGeo = [...events].sort((a, b) => {
+      const rank = { CRITICAL: 0, WARNING: 1 };
+      return (rank[a.severity] ?? 2) - (rank[b.severity] ?? 2);
+    });
+    for (const ev of sortedForGeo) {
+      if (ev.lat != null && ev.lon != null) continue; // already geocoded
+      const region = ev.region || ev.country || '';
+      if (!region) continue;
+      if (geoCount >= 10) break; // hard cap to stay within timeout budget
+      // Stagger 1.1 s per request to respect Nominatim 1 req/sec limit
+      await new Promise(r => setTimeout(r, geoDelay));
+      geoDelay = 1100;
+      geoCount++;
+      const coords = await geocodeRegion(region);
+      if (coords) {
+        ev.lat = coords.lat;
+        ev.lon = coords.lon;
+        // Backfill the queue row's location JSONB so admin panel shows coords
+        if (ev.queueId) {
+          // Fetch current location object first so we don't clobber the country field
+          const { data: qRow } = await supabase.from('argus_event_queue')
+            .select('location').eq('id', ev.queueId).single();
+          const existing = (qRow && qRow.location) || {};
+          await supabase.from('argus_event_queue')
+            .update({ location: { ...existing, lat: coords.lat, lon: coords.lon } })
+            .eq('id', ev.queueId);
+        }
+      }
+    }
+  }
 
   // ── Pass 1: regex-only decisions ─────────────────────────────────────────────
   for (const ev of events) {

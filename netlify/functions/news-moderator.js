@@ -276,11 +276,11 @@ exports.handler = async function(event) {
     }
 
     const tier = sourceTier(ev.source);
-    const isCriticalOrWarning = ev.severity === 'CRITICAL' || ev.severity === 'WARNING';
+    const isHighEnough = ev.severity === 'CRITICAL' || ev.severity === 'WARNING' || ev.severity === 'WATCH';
     const hasCoords = ev.lat != null && ev.lon != null;
 
-    // Auto-approve: trusted source + high severity + geocoded
-    if (tier <= 2 && tier > 0 && isCriticalOrWarning && hasCoords) {
+    // Auto-approve: trusted source + CRITICAL/WARNING/WATCH + geocoded
+    if (tier <= 2 && tier > 0 && isHighEnough && hasCoords) {
       const published = await publishToGlobe(supabase, ev);
       if (published) {
         results.approved++;

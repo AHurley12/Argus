@@ -5185,12 +5185,12 @@ async function fetchAndClassify() {
   return classified;
 }
 
-// ── Auto-suggest top events to admin queue (max 15 CRITICAL/WARNING per day) ──
+// ── Auto-suggest top events to admin queue (max 15 events per day) ───────────
 // Runs once per day after fetchAndClassify(). Submits to argus_event_queue
 // with status 'pending' and source 'AUTO_SUGGEST' so admins can review,
 // set coordinates, and approve for globe plotting.
 var AUTO_SUGGEST_CAP   = 15;
-var AUTO_SUGGEST_SEVS  = { CRITICAL: 0, WARNING: 1 };  // only these tiers qualify
+var AUTO_SUGGEST_SEVS  = { CRITICAL: 0, WARNING: 1, WATCH: 2 };  // WATCH included for ongoing conflicts
 var AUTO_SUGGEST_TODAY = (function() {
   var d = new Date();
   return d.getUTCFullYear() + '-' + String(d.getUTCMonth() + 1).padStart(2,'0') + '-' + String(d.getUTCDate()).padStart(2,'0');

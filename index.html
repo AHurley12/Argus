@@ -4808,11 +4808,12 @@ var _CLAUDE_SYS = [
   '',
   'RULES:',
   '- Active military strikes or large-scale violence → at minimum "warning", usually "critical".',
+  '- Ongoing active conflicts (Ukraine, Gaza, Sudan, Myanmar, etc.) → "warning" even for routine updates.',
   '- Threats without confirmed action → "watch" or "warning" depending on credibility.',
   '- Protests without violence → "watch" + "conflict".',
   '- Major disasters with casualties → "critical".',
   '- Sanctions or significant legislation → "policy" with risk based on scale.',
-  '- When uncertain on severity, default to the lower level.',
+  '- Do not default to "low" for active conflict zones — ongoing war is at minimum "watch".',
 ].join('\n');
 
 var _AI_CLASS_BUCKET = (function() {
@@ -5123,7 +5124,7 @@ async function fetchAndClassify() {
     '?apikey=__KEY__' +
     '&q=' + encodeURIComponent('war OR conflict OR casualties OR sanctions OR trade OR oil OR disaster') +
     '&language=en' +
-    '&size=10';
+    '&size=50';
 
   var _fetchCtrl = new AbortController();
   var _fetchTimer = setTimeout(function() { _fetchCtrl.abort(); }, 12000);
@@ -5210,9 +5211,11 @@ function autoSuggestTopEvents(classified) {
   var submitted = {};
   try { submitted = JSON.parse(localStorage.getItem(dedupKey) || '{}'); } catch(e) {}
 
-  // Pick top CRITICAL/WARNING events not already submitted today
+  // Pick qualifying events: CRITICAL/WARNING/WATCH always; LOW only for active conflict/disaster types
   var candidates = classified.filter(function(ev) {
-    return AUTO_SUGGEST_SEVS[ev.severity] !== undefined;
+    if (AUTO_SUGGEST_SEVS[ev.severity] !== undefined) return true;
+    if (ev.severity === 'LOW' && (ev.type === 'CONFLICT' || ev.type === 'DISASTER')) return true;
+    return false;
   });
   // Already sorted by plotPriority descending from fetchAndClassify
   var toSubmit = [];

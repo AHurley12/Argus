@@ -13,13 +13,21 @@
 [functions."*"]
   timeout = 26
 
-# ── Scheduled cache pre-warmer (runs every hour) ──────────────────────────────
+# ── Scheduled cache pre-warmer (runs every hour at :00) ──────────────────────
 # Proactively refreshes shared Supabase cache before TTLs expire.
 # Cache hits return immediately (0 external API calls); only stale entries
 # trigger real upstream requests. Comtrade: ~9 real calls/day (well under 500/day limit).
 [functions."cache-warmer"]
   schedule = "0 * * * *"
   timeout  = 120
+
+# ── Hourly autonomous news pipeline (runs every hour at :30) ─────────────────
+# Fetches 50 NewsData articles, classifies via keyword + Haiku, geocodes, and
+# writes qualifying events to the globe — no browser visit required.
+# Offset from cache-warmer to avoid simultaneous execution.
+[functions."news-fetcher"]
+  schedule = "30 * * * *"
+  timeout  = 60
 
 # ── Daily event lifecycle reassessment (runs at 02:00 UTC) ────────────────────
 # Extends ongoing events (blockades, displacement, conflicts) that match
